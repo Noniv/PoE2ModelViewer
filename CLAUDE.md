@@ -44,6 +44,7 @@ Sections are separated by `/* ==== … ==== */` banner comments, in this order:
 ## Game data facts (verified against the install, Dec 2026)
 
 - **Storage**: `Bundles2/_.index.bin` plus `*.bundle.bin`. A bundle has a 60-byte header, then u32 block sizes, then Oodle blocks of 256 KB each. `ooz-wasm` decodes all of them.
+- **Texture streaming** (since a mid-December 2026 patch): the main index lists `foo.dds` in its path table but has no file record for it, only for `foo.dds.header` (a 28-byte header with the full size and mip count, then a small DDS with the lowest mips). The full DDS is in `_.index.high.bin` / `_.index.low.bin`, which have the same layout as the main index without the path table, and point to `HighQ/Streaming/…` / `LowQ/Streaming/…` bundles grouped per object. `locate()` checks the main index, then high, then low; `loadTexture` falls back to the small DDS in the `.header` file.
 - **Path hash**: MurmurHash64A, seed `0x1337b33f`, over the lower-case path. All index paths are lower case.
 - **Index**: ~65k bundles and ~4.3M files. Most entries are shader caches with no extension.
 - **Coordinates**: native space is −Z up, −Y forward, **left-handed** (checked with the L/R shoulder and foot bones). The model root uses `NATIVE_TO_THREE` = (x, −z, −y), a mirror; three.js flips the winding automatically.

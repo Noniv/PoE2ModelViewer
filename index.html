@@ -779,25 +779,55 @@ async function readBundle(name, offset, size) {
 /* ============================================================
    Index (_.index.bin)
    ============================================================ */
-const IDX = { bundles: [], table: null, tdv: null, slots: null, mask: 0, entries: [], astByDir: new Map(), fileCount: 0 };
-function lookup(path) {
-  if (!IDX.slots) return null;
-  const h = murmur64a(TE.encode(norm(path)));
-  const lo = Number(h & 0xffffffffn) >>> 0, hi = Number(h >> 32n) >>> 0, t = IDX.tdv;
-  let s = lo & IDX.mask;
+const IDX = { bundles: [], table: null, tdv: null, slots: null, mask: 0, entries: [], astByDir: new Map(), fileCount: 0, streams: [] };
+// One hash table ({ bundles, tdv, slots, mask }): the main index or a streaming index.
+function lookupIn(T, lo, hi) {
+  const t = T.tdv;
+  let s = lo & T.mask;
   for (;;) {
-    const i = IDX.slots[s];
+    const i = T.slots[s];
     if (i === -1) return null;
     const o = i * 20;
-    if (t.getUint32(o, true) === lo && t.getUint32(o + 4, true) === hi) return { bundle: t.getUint32(o + 8, true), offset: t.getUint32(o + 12, true), size: t.getUint32(o + 16, true) };
-    s = (s + 1) & IDX.mask;
+    if (t.getUint32(o, true) === lo && t.getUint32(o + 4, true) === hi) return { name: T.bundles[t.getUint32(o + 8, true)], offset: t.getUint32(o + 12, true), size: t.getUint32(o + 16, true) };
+    s = (s + 1) & T.mask;
   }
 }
+// Every place a file can be read from: the main index first, then the streaming indexes
+// (_.index.high.bin, _.index.low.bin), which hold the full-size textures since a mid-December 2026 patch.
+// In folder mode, copies whose bundle isn't on disk (e.g. LowQ when only HighQ is installed) are skipped.
+function locate(path) {
+  if (!IDX.slots) return [];
+  const h = murmur64a(TE.encode(norm(path)));
+  const lo = Number(h & 0xffffffffn) >>> 0, hi = Number(h >> 32n) >>> 0, out = [];
+  for (const T of [IDX, ...IDX.streams]) {
+    const r = lookupIn(T, lo, hi);
+    if (r && (S.kind !== 'files' || S.files.has((r.name + '.bundle.bin').toLowerCase()))) out.push(r);
+  }
+  return out;
+}
+const lookup = path => locate(path)[0] || null;
 const exists = p => !!lookup(p);
 async function readGameFile(path) {
-  const r = lookup(path);
-  if (!r) throw new Error('file not found in the index: ' + path);
-  return readBundle(IDX.bundles[r.bundle], r.offset, r.size);
+  const rs = locate(path);
+  if (!rs.length) throw new Error('file not found in the index: ' + path);
+  let err;
+  for (const r of rs) { try { return await readBundle(r.name, r.offset, r.size); } catch (e) { err = e; } }
+  throw err;
+}
+async function loadStreamIndex(name) {
+  if (S.kind === 'files' && !S.files.has(name)) return null;
+  const data = await decodeBundleAsync(await readWhole(name));
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let p = 0;
+  const bc = dv.getUint32(p, true); p += 4;
+  const bundles = new Array(bc);
+  for (let i = 0; i < bc; i++) { const n = dv.getUint32(p, true); p += 4; bundles[i] = TD8.decode(data.subarray(p, p + n)); p += n + 4; }
+  const fc = dv.getUint32(p, true); p += 4;
+  const tdv = new DataView(data.buffer, data.byteOffset + p, fc * 20);
+  let cap = 1; while (cap < fc * 1.5) cap <<= 1;
+  const slots = new Int32Array(cap).fill(-1), mask = cap - 1;
+  for (let i = 0; i < fc; i++) { let s = tdv.getUint32(i * 20, true) & mask; while (slots[s] !== -1) s = (s + 1) & mask; slots[s] = i; }
+  return { bundles, tdv, slots, mask };
 }
 async function tryRead(path) { try { return lookup(path) ? await readGameFile(path) : null; } catch (e) { console.warn(path, e); return null; } }
 
@@ -864,6 +894,12 @@ async function loadIndex() {
   }
   entries.sort((a, b) => a.p < b.p ? -1 : a.p > b.p ? 1 : 0);
   IDX.entries = entries; IDX.astByDir = astByDir;
+  setStatus('Reading the texture streaming indexes…'); await tick();
+  const streams = [];
+  for (const n of ['_.index.high.bin', '_.index.low.bin']) {
+    try { const T = await loadStreamIndex(n); if (T) streams.push(T); } catch (e) { console.warn(n, e); }
+  }
+  IDX.streams = streams;
   setProgress(1);
 }
 
@@ -1229,8 +1265,15 @@ function loadTexture(ctx, path, srgb) {
     pr = (async () => {
       let p = path;
       for (let hop = 0; hop < 3; hop++) {
-        const bytes = await tryRead(p);
+        let bytes = await tryRead(p), preview = false;
+        if (!bytes && /\.dds$/i.test(p)) {
+          // Full-size texture not installed: <name>.dds.header ends with a small DDS (the lowest mips), use that.
+          const hb = await tryRead(p + '.header');
+          const at = hb ? hb.findIndex((b, i) => i < 64 && b === 0x44 && hb[i + 1] === 0x44 && hb[i + 2] === 0x53 && hb[i + 3] === 0x20) : -1;
+          if (at >= 0) { bytes = hb.subarray(at); preview = true; }
+        }
         if (!bytes) { ctx.warn('texture not found: ' + p); return null; }
+        if (preview) ctx.warn(`${baseName(p)}: full-size texture not found, showing its small preview`);
         let d; try { d = parseDds(bytes); } catch (e) { ctx.warn(`${baseName(p)}: ${e.message}`); return null; }
         if (d.redirect) { p = d.redirect; continue; }
         const t = ddsToTexture(d, srgb, m => ctx.warn(`${baseName(p)}: ${m}`));
